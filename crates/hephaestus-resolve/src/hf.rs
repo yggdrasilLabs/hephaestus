@@ -1,14 +1,17 @@
-//! HuggingFace model download operations.
+//! `HuggingFace` model download operations.
 //!
-//! Downloads ONNX model files from the HuggingFace Hub using the `hf-hub`
+//! Downloads ONNX model files from the `HuggingFace` Hub using the `hf-hub`
 //! crate. Handles the `onnx/model.onnx` vs `model.onnx` layout convention
 //! and returns the snapshot root directory for `ClassifierPipeline::new()`.
 
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
 use hf_hub::{HFClient, HFError};
 
 use crate::error::ResolveError;
+use crate::onnx;
+use crate::storage::{MODEL_ONNX, ONNX_SUBDIR_MODEL};
 
 /// Split a combined model ID into `(owner, name)` components.
 ///
@@ -24,16 +27,15 @@ pub(crate) fn split_model_id(model_id: &str) -> (String, String) {
     }
 }
 
-/// Download a model's ONNX files from HuggingFace Hub.
+/// Download a model's ONNX files from `HuggingFace` Hub.
 ///
 /// Tries `onnx/model.onnx` first, falls back to `model.onnx`. If neither
 /// exists, returns [`ResolveError::NoOnnxExport`] per D-04. Also downloads
-/// `tokenizer.json` and `config.json`.
+/// every external data file the ONNX file names (for example
+/// `model.onnx_data`), `tokenizer.json` and `config.json`.
 ///
 /// Returns the snapshot root directory containing all model files.
-pub(crate) async fn download_from_hf(
-    model_id: &str,
-) -> Result<PathBuf, ResolveError> {
+pub(crate) async fn download_from_hf(model_id: &str) -> Result<PathBuf, ResolveError> {
     let client = HFClient::new()
         .map_err(|e| ResolveError::HuggingFace(format!("failed to create HFClient: {e}")))?;
 
@@ -41,7 +43,12 @@ pub(crate) async fn download_from_hf(
     let repo = client.model(&owner, &name);
 
     // Try onnx/model.onnx first, then model.onnx (D-04, Pitfall 4).
-    let onnx_path = match repo.download_file().filename("onnx/model.onnx").send().await {
+    let onnx_path = match repo
+        .download_file()
+        .filename("onnx/model.onnx")
+        .send()
+        .await
+    {
         Ok(path) => path,
         Err(HFError::EntryNotFound { .. }) => {
             // Try flat layout.
@@ -62,6 +69,30 @@ pub(crate) async fn download_from_hf(
         }
     };
 
+    // External data (weights of models over protobuf's 2 GB limit) must
+    // sit next to the ONNX file in the snapshot.
+    let onnx_rel = if onnx_path.parent().and_then(|p| p.file_name()) == Some(OsStr::new("onnx")) {
+        ONNX_SUBDIR_MODEL
+    } else {
+        MODEL_ONNX
+    };
+    for location in onnx::external_data_files(&onnx_path).await? {
+        let filename = onnx::sibling_path(onnx_rel, &location);
+        match repo.download_file().filename(&filename).send().await {
+            Ok(_) => {}
+            Err(HFError::EntryNotFound { .. }) => {
+                return Err(ResolveError::InvalidModelFile(format!(
+                    "{model_id}: {onnx_rel} names external data {filename}, which the repo lacks"
+                )));
+            }
+            Err(e) => {
+                return Err(ResolveError::HuggingFace(format!(
+                    "failed to download {filename}: {e}"
+                )));
+            }
+        }
+    }
+
     // Download supporting files.
     let _tokenizer = repo
         .download_file()
@@ -77,14 +108,11 @@ pub(crate) async fn download_from_hf(
         .filename("config.json")
         .send()
         .await
-        .map_err(|e| {
-            ResolveError::HuggingFace(format!("failed to download config.json: {e}"))
-        })?;
+        .map_err(|e| ResolveError::HuggingFace(format!("failed to download config.json: {e}")))?;
 
     // Optional: vocab.json (required by CTC ASR models like wav2vec2).
     match repo.download_file().filename("vocab.json").send().await {
-        Ok(_) => {}
-        Err(HFError::EntryNotFound { .. }) => {}
+        Ok(_) | Err(HFError::EntryNotFound { .. }) => {}
         Err(e) => {
             tracing::warn!(model_id, error = %e, "failed to download optional vocab.json");
         }
@@ -93,20 +121,26 @@ pub(crate) async fn download_from_hf(
     // Navigate to snapshot root from the ONNX file path.
     // onnx_path is {snapshot_root}/onnx/model.onnx or {snapshot_root}/model.onnx
     let snapshot_root =
-        if onnx_path.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("onnx")) {
+        if onnx_path.parent().and_then(|p| p.file_name()) == Some(OsStr::new("onnx")) {
             onnx_path
                 .parent()
                 .and_then(|p| p.parent())
-                .ok_or_else(|| ResolveError::HuggingFace(
-                    format!("unexpected ONNX path structure: {}", onnx_path.display()),
-                ))?
+                .ok_or_else(|| {
+                    ResolveError::HuggingFace(format!(
+                        "unexpected ONNX path structure: {}",
+                        onnx_path.display()
+                    ))
+                })?
                 .to_path_buf()
         } else {
             onnx_path
                 .parent()
-                .ok_or_else(|| ResolveError::HuggingFace(
-                    format!("ONNX file has no parent directory: {}", onnx_path.display()),
-                ))?
+                .ok_or_else(|| {
+                    ResolveError::HuggingFace(format!(
+                        "ONNX file has no parent directory: {}",
+                        onnx_path.display()
+                    ))
+                })?
                 .to_path_buf()
         };
 

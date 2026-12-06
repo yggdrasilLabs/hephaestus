@@ -8,6 +8,7 @@
 pub mod error;
 pub mod forge;
 pub(crate) mod hf;
+pub(crate) mod onnx;
 pub mod resolver;
 pub(crate) mod storage;
 

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+futures-util.workspace = true
 opendal.workspace = true
 hf-hub.workspace = true
 reqwest.workspace = true
@@ -12,8 +13,8 @@ serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["fs", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 
 [dev-dependencies]
 mockall.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "fs", "io-util", "time"] }
